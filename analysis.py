@@ -136,27 +136,27 @@ def get_windows_file_attributes_stats(path: str) -> Dict[str, int]:
 def show_windows_directory_stats(path: str) -> bool:
     is_valid, error_msg = utils.validate_windows_path(path)
     if not is_valid:
-        print(f"[-] Ошибка: {error_msg}")
+        print(f"[-] Error: {error_msg}")
         return False
-    print(f"\n=== Статистика: {path} ===")
+    print(f"\n=== Statistics: {path} ===")
 
     files_count = count_files(path)[1]
-    print(f"Общее количество файлов: {files_count}")
+    print(f"Total files: {files_count}")
 
     total_size = count_bytes(path)[1]
-    print(f"Общий размер: {utils.format_size(total_size)}")
+    print(f"Total size: {utils.format_size(total_size)}")
 
     types_stats = analyze_windows_file_types(path)[1]
-    print("\n[*] Топ-5 расширений:")
+    print("\n[*] Largest files:")
 
     sorted_items = sorted(types_stats.items(), key=lambda x: x[1]['count'], reverse=True)
     for ext, data in sorted_items[:5]:
         size_str = utils.format_size(data['total_size'])
-        print(f"  {ext}: {data['count']} шт. ({size_str})")
+        print(f"  {ext}: {data['count']} items ({size_str})")
 
     attr_stats = get_windows_file_attributes_stats(path)
-    print(f"\n[*] Скрытых: {attr_stats['hidden']}")
-    print(f"    Системных: {attr_stats['system']}")
-    print(f"    Только для чтения: {attr_stats['readonly']}")
+    print(f"\n[*] Hidden: {attr_stats['hidden']}")
+    print(f"    System: {attr_stats['system']}")
+    print(f"    Read only: {attr_stats['readonly']}")
 
     return True
