@@ -147,7 +147,7 @@ def show_windows_directory_stats(path: str) -> bool:
     print(f"Total size: {utils.format_size(total_size)}")
 
     types_stats = analyze_windows_file_types(path)[1]
-    print("\n[*] Largest files:")
+    print("\n[*] File types:")
 
     sorted_items = sorted(types_stats.items(), key=lambda x: x[1]['count'], reverse=True)
     for ext, data in sorted_items[:5]:
