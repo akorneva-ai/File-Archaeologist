@@ -1,7 +1,8 @@
 import ctypes
 import os
+import fnmatch
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Generator
 import utils
 
 SYSTEM_DIR_NAMES = frozenset({
@@ -249,4 +250,248 @@ def get_windows_special_folders() -> Dict[str, str]:
         folders["OneDrive"] = one_drive
 
     return {name: path for name, path in folders.items()
-            if os.path.isdir(path)}
+if os.path.isdir(path)}
+
+SKIP_TREE_DIRS = frozenset({
+    "windows", "winsxs", "system32", "syswow64", "driverstore",
+    "$recycle.bin", "system volume information", "recovery", "perflogs",
+    "node_modules", "appdata", "programdata",
+})
+
+MAX_TREE_DEPTH = 10
+
+TYPE_TREE_DIR = "directory"
+TYPE_TREE_FILE = "file"
+TYPE_TREE_LINK = "link"
+
+
+def _tree_name(path: str) -> str:
+    return os.path.basename(path.rstrip("\\/")) or path
+
+
+def _is_skipped_dir(path: str) -> bool:
+    return os.path.basename(_path_key(path)) in SKIP_TREE_DIRS
+
+
+def _empty_tree_node(name: str, node_type: str, path: str,
+                     depth: int) -> Dict[str, Any]:
+    return {
+        "name": name,
+        "type": node_type,
+        "path": path,
+        "depth": depth,
+        "children": [],
+        "truncated": False,
+    }
+
+
+def _build_tree(path: str, depth: int, max_depth: int,
+                visited: set) -> Dict[str, Any]:
+    path = os.path.normpath(path)
+    node = _empty_tree_node(_tree_name(path), TYPE_TREE_DIR, path, depth)
+    key = _path_key(path)
+
+    if depth >= max_depth:
+        node["truncated"] = True
+        return node
+
+    if key in visited:
+        node["truncated"] = True
+        node["cycle"] = True
+        return node
+
+    if depth > 0 and _is_skipped_dir(path):
+        node["truncated"] = True
+        node["skipped"] = True
+        return node
+
+    visited.add(key)
+
+    success, items = list_directory(path)
+
+    if not success:
+        node["truncated"] = True
+        return node
+
+    for item in items:
+        child_path = os.path.join(path, item["name"])
+        child_name = str(item["name"])
+
+        if item["type"] == TYPE_DIR:
+            node["children"].append(
+                _build_tree(child_path, depth + 1, max_depth, visited)
+            )
+        elif item["type"] == TYPE_LINK:
+            node["children"].append(
+                _empty_tree_node(child_name, TYPE_TREE_LINK,
+                                 child_path, depth + 1)
+            )
+        else:
+            child = _empty_tree_node(child_name, TYPE_TREE_FILE,
+                                     child_path, depth + 1)
+            child["size"] = int(item.get("size", 0))
+            node["children"].append(child)
+
+    return node
+
+
+def build_windows_tree_recursive(
+        path: Any,
+        depth: int = 0,
+        max_depth: int = 5,
+        visited: Optional[set] = None
+) -> Dict[str, Any]:
+    """Рекурсивное построение дерева каталогов Windows с визуализацией"""
+
+    if visited is None:
+        visited = set()
+
+    if max_depth < 0:
+        raise ValueError("max_depth не может быть отрицательным")
+
+    return _build_tree(str(path), depth, max_depth, visited)
+
+
+def _render_tree(node: Dict[str, Any], prefix: str,
+                 child_prefix: str, lines: List[str]) -> None:
+    lines.append(prefix + str(node.get("name", "")))
+
+    children = node.get("children", [])
+
+    for index, child in enumerate(children):
+        is_last = index == len(children) - 1
+        connector = "└── " if is_last else "├── "
+        next_prefix = child_prefix + ("    " if is_last else "│   ")
+        _render_tree(child, child_prefix + connector, next_prefix, lines)
+
+
+def format_windows_tree(tree: Dict[str, Any]) -> List[str]:
+    """Текстовое представление дерева каталогов для печати"""
+
+    lines: List[str] = []
+    _render_tree(tree, "", "", lines)
+    return lines
+
+
+def print_windows_tree(tree: Dict[str, Any]) -> None:
+    """Печать дерева каталогов в консоль"""
+
+    for line in format_windows_tree(tree):
+        print(line)
+
+
+def _explore(path: str, history: List[str], visited: set,
+             depth: int) -> Generator[Tuple[str, List[str]], None, None]:
+    path = os.path.normpath(path)
+    key = _path_key(path)
+
+    if key in visited or depth > MAX_TREE_DEPTH:
+        return
+
+    visited.add(key)
+    history.append(path)
+
+    yield path, list(history)
+
+    success, items = list_directory(path)
+
+    if success:
+        for item in items:
+            if item["type"] != TYPE_DIR:
+                continue
+
+            child_path = os.path.join(path, item["name"])
+
+            if _is_skipped_dir(child_path):
+                continue
+
+            yield from _explore(child_path, history, visited, depth + 1)
+
+    history.pop()
+
+
+def recursive_path_explorer(
+        start_path: str,
+        history: Optional[List[str]] = None
+) -> Generator[Tuple[str, List[str]], None, None]:
+    """Рекурсивный генератор навигации с сохранением истории посещений"""
+
+    visited = set()
+
+    if history is None:
+        history = []
+    else:
+        history = [os.path.normpath(str(path)) for path in history]
+        visited = {_path_key(path) for path in history}
+
+    yield from _explore(str(start_path), history, visited, 0)
+
+
+def _structure_type(item: Dict[str, Any]) -> str:
+    if item["type"] == TYPE_LINK:
+        return "LINK"
+    if item["type"] == TYPE_DIR:
+        return "DIR"
+    if item.get("system"):
+        return "SYSTEM"
+    if item.get("hidden"):
+        return "HIDDEN"
+    return "FILE"
+
+
+def _matches_pattern(name: str, pattern: str) -> bool:
+    if pattern in ("", "*"):
+        return True
+    return fnmatch.fnmatch(name.lower(), pattern.lower())
+
+
+def analyze_windows_structure_recursive(
+        path: str,
+        pattern: str = "*",
+        level: int = 0,
+        visited: Optional[set] = None
+) -> List[Tuple[int, str, str]]:
+    """Рекурсивный анализ структуры каталогов с поиском по шаблонам"""
+
+    path = os.path.normpath(str(path))
+    records: List[Tuple[int, str, str]] = []
+    _collect_structure(path, pattern, level, visited if visited else set(),
+                       records)
+    return records
+
+
+def _collect_structure(
+        path: str,
+        pattern: str,
+        level: int,
+        visited: set,
+        records: List[Tuple[int, str, str]]
+) -> None:
+    key = _path_key(path)
+
+    if key in visited or level > MAX_TREE_DEPTH:
+        return
+
+    visited.add(key)
+
+    success, items = list_directory(path)
+
+    if not success:
+        return
+
+    for item in items:
+        child_path = os.path.join(path, str(item["name"]))
+        item_type = _structure_type(item)
+
+        if item_type == "DIR":
+            records.append((level, item_type, child_path))
+
+            skip = _is_skipped_dir(child_path) or _is_system_dir(child_path)
+
+            if not skip:
+                _collect_structure(child_path, pattern, level + 1,
+                                   visited, records)
+            continue
+
+        if _matches_pattern(str(item["name"]), pattern):
+            records.append((level, item_type, child_path))
