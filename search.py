@@ -2,6 +2,8 @@ import fnmatch
 import os
 import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+from collections import Counter
+import math
 
 import analysis
 import navigation
@@ -30,43 +32,67 @@ def _is_system_dir(path: str) -> bool:
     return name in SKIP_DIR_NAMES or name == "windows"
 
 
-def _walk_files(path: str, depth: int = 0, skip_system: bool = False,
-                visited: Optional[set] = None) -> Iterator[Dict[str, Any]]:
+def _is_link_or_reparse(path: str) -> bool:
+    if os.path.islink(path):
+        return True
+
+    try:
+        return utils.is_reparse_point_windows(path)
+    except (OSError, AttributeError):
+        return False
+
+def _walk_files(
+        path: str,
+        depth: int = 0,
+        skip_system: bool = False,
+        visited: Optional[set] = None,
+        max_depth: int = MAX_DEPTH
+) -> Iterator[Dict[str, Any]]:
+    max_depth = max(0, min(int(max_depth), MAX_DEPTH))
+
     if visited is None:
         visited = set()
-
-    if depth > MAX_DEPTH:
+    if depth > max_depth:
         return
+    key = _path_key(os.path.realpath(path))
 
-    key = _path_key(path)
     if key in visited:
         return
+
     visited.add(key)
 
     success, items = navigation.list_directory(path)
+
     if not success:
         return
 
     for item in items:
         name = str(item["name"])
         item_path = os.path.join(path, name)
+        item_type = item["type"]
 
-        if item["type"] == TYPE_DIR:
+        if item_type == TYPE_LINK or _is_link_or_reparse(item_path):
+            continue
+
+        if item_type == TYPE_DIR:
             if skip_system and _is_system_dir(item_path):
                 continue
-            yield from _walk_files(item_path, depth + 1, skip_system, visited)
-        elif item["type"] == TYPE_FILE:
+
+            if depth < max_depth:
+                yield from _walk_files(
+                    item_path,
+                    depth + 1,
+                    skip_system,
+                    visited,
+                    max_depth
+                )
+
+        elif item_type == TYPE_FILE:
             result = dict(item)
             result["path"] = item_path
             result["ext"] = os.path.splitext(name)[1].lower()
+
             yield result
-
-
-def _walk_files_safe(path: str, max_depth: int = MAX_DEPTH
-                     ) -> Iterator[Dict[str, Any]]:
-    if max_depth > MAX_DEPTH:
-        max_depth = MAX_DEPTH
-    return _walk_files(path, 0, False, set())
 
 
 def _limit(results: List[Any]) -> List[Any]:
@@ -94,7 +120,9 @@ def find_files_windows(pattern: str, path: str, case_sensitive: bool = False,
 
     results: List[str] = []
 
-    for item in _walk_files(path, 0, True, set()):
+    for item in _walk_files(
+            path, 0, True, set(), max_depth
+    ):
         name = str(item["name"])
         compare_name = name if case_sensitive else name.lower()
 
@@ -105,8 +133,11 @@ def find_files_windows(pattern: str, path: str, case_sensitive: bool = False,
 
     return results
 
-
-def find_by_windows_extension(extensions: List[str], path: str) -> List[str]:
+def find_by_windows_extension(
+        extensions: List[str],
+        path: str,
+        max_depth: int = MAX_DEPTH
+) -> List[str]:
     is_valid, _ = utils.validate_windows_path(path)
     if not is_valid:
         return []
@@ -118,7 +149,9 @@ def find_by_windows_extension(extensions: List[str], path: str) -> List[str]:
 
     results: List[str] = []
 
-    for item in _walk_files(path, 0, True, set()):
+    for item in _walk_files(
+            path, 0, True, set(), max_depth
+    ):
         if item["ext"] in wanted:
             results.append(item["path"])
             if len(results) >= MAX_RESULTS:
@@ -126,9 +159,11 @@ def find_by_windows_extension(extensions: List[str], path: str) -> List[str]:
 
     return results
 
-
-def find_large_files_windows(min_size_mb: float, path: str
-                             ) -> List[Dict[str, Any]]:
+def find_large_files_windows(
+        min_size_mb: float,
+        path: str,
+        max_depth: int = MAX_DEPTH
+) -> List[Dict[str, Any]]:
     is_valid, _ = utils.validate_windows_path(path)
     if not is_valid:
         return []
@@ -136,7 +171,9 @@ def find_large_files_windows(min_size_mb: float, path: str
     min_size_bytes = float(min_size_mb) * 1024 * 1024
     results: List[Dict[str, Any]] = []
 
-    for item in _walk_files(path, 0, True, set()):
+    for item in _walk_files(
+            path, 0, True, set(), max_depth
+    ):
         size = int(item.get("size", 0))
         if size < min_size_bytes:
             continue
@@ -151,8 +188,10 @@ def find_large_files_windows(min_size_mb: float, path: str
     results.sort(key=lambda entry: entry["size"], reverse=True)
     return _limit(results)
 
-
-def find_windows_system_files(path: str = "") -> List[str]:
+def find_windows_system_files(
+        path: str = "",
+        max_depth: int = MAX_DEPTH
+) -> List[str]:
     roots: List[str] = []
 
     if path:
@@ -171,7 +210,9 @@ def find_windows_system_files(path: str = "") -> List[str]:
     seen = set()
 
     for root in roots:
-        for item in _walk_files(root, 0, True, set()):
+        for item in _walk_files(
+                root, 0, True, set(), max_depth
+        ):
             if item["ext"] not in SYSTEM_EXTENSIONS:
                 continue
 
@@ -229,34 +270,22 @@ def format_windows_search_results(results: List, search_type: str) -> None:
 
 
 ENCODINGS = ("utf-8", "cp1251", "cp866", "utf-16")
+def _search_file_lines(path: str, regex: re.Pattern,
+                       encoding: str) -> List[int]:
+    lines_found = []
 
+    with open(path, "r", encoding=encoding) as file:
+        for number, line in enumerate(file, 1):
+            if regex.search(line):
+                lines_found.append(number)
 
-def _read_text(path: str, max_bytes: int) -> Optional[str]:
-    try:
-        with open(path, "rb") as file:
-            raw = file.read(max_bytes + 1)
-    except OSError:
-        return None
-
-    if len(raw) > max_bytes:
-        return None
-
-    if b"\x00" in raw[:2048] and not raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return None
-
-    for encoding in ENCODINGS:
-        try:
-            return raw.decode(encoding)
-        except (UnicodeDecodeError, LookupError):
-            continue
-
-    return raw.decode("utf-8", errors="ignore")
+    return lines_found
 
 
 def recursive_content_search(root_path: str, search_pattern: str,
                              file_extensions: Optional[List[str]] = None,
                              content_cache: Optional[Dict[str, str]] = None,
-                             max_file_size_mb: float = 5.0,
+                             max_file_size_mb: Optional[float] = None,
                              max_depth: int = MAX_DEPTH
                              ) -> List[Tuple[str, List[int]]]:
     is_valid, _ = utils.validate_windows_path(root_path)
@@ -276,34 +305,148 @@ def recursive_content_search(root_path: str, search_pattern: str,
         extensions = {_normalize_extension(ext) for ext in file_extensions}
         extensions.discard("")
 
-    max_bytes = int(max_file_size_mb * 1024 * 1024)
     results: List[Tuple[str, List[int]]] = []
 
-    for item in _walk_files(root_path, 0, True, set()):
+    for item in _walk_files(
+            root_path, 0, True, set(), max_depth
+    ):
         if extensions is not None and item["ext"] not in extensions:
             continue
 
-        if int(item.get("size", 0)) > max_bytes:
+        item_path = item["path"]
+
+        if (max_file_size_mb is not None
+                and int(item.get("size", 0)) > max_file_size_mb * 1024 * 1024):
             continue
 
-        item_path = item["path"]
-        lines_found: List[int] = []
+        cached_encoding = content_cache.get(item_path)
 
-        text = content_cache.get(item_path)
-        if text is None:
-            text = _read_text(item_path, max_bytes)
-            if text is None:
+        encodings_to_try = list(ENCODINGS)
+        if cached_encoding in encodings_to_try:
+            encodings_to_try.remove(cached_encoding)
+            encodings_to_try.insert(0, cached_encoding)
+
+        for encoding in encodings_to_try:
+            try:
+                lines_found = _search_file_lines(item_path, regex, encoding)
+                content_cache[item_path] = encoding
+                break
+            except UnicodeDecodeError:
                 continue
-            content_cache[item_path] = text
-
-        for number, line in enumerate(text.splitlines(), 1):
-            if regex.search(line):
-                lines_found.append(number)
+            except OSError:
+                lines_found = []
+                break
+        else:
+            lines_found = []
 
         if lines_found:
             results.append((item_path, lines_found))
             if len(results) >= MAX_RESULTS:
                 break
+
+    return results
+
+
+def _tokenize(text: str) -> List[str]:
+    words = re.findall(r"[a-zA-Zа-яА-ЯёЁ]+", text.lower())
+    return words
+
+
+def _calculate_tf(text: str) -> Dict[str, int]:
+    words = _tokenize(text)
+    return Counter(words)
+
+def smart_recursive_search(
+        root_path: str,
+        query: str,
+        search_context: Optional[Dict[str, Any]] = None,
+        relevance_threshold: float = 0.5
+) -> List[Tuple[str, float]]:
+
+    is_valid, _ = utils.validate_windows_path(root_path)
+
+    if not is_valid or not query.strip():
+        return []
+
+    query_words = _tokenize(query)
+
+    if not query_words:
+        return []
+
+    documents = {}
+
+    for item in _walk_files(root_path):
+        if item["ext"] not in (".txt", ".md", ".py", ".log", ".csv"):
+            continue
+
+        try:
+            with open(item["path"], "r", encoding="utf-8") as file:
+                content = file.read()
+
+            documents[item["path"]] = _tokenize(content)
+
+        except (OSError, UnicodeDecodeError):
+            continue
+
+    if not documents:
+        return []
+
+    total_documents = len(documents)
+
+    document_frequency = Counter()
+
+    for words in documents.values():
+        document_frequency.update(set(words))
+
+    idf = {
+        word: math.log(
+            (total_documents + 1) / (frequency + 1)
+        ) + 1
+        for word, frequency in document_frequency.items()
+    }
+
+    query_tf = Counter(query_words)
+
+    query_vector = {
+        word: count * idf.get(
+            word, math.log(total_documents + 1) + 1
+        )
+        for word, count in query_tf.items()
+    }
+
+    query_norm = math.sqrt(
+        sum(weight ** 2 for weight in query_vector.values())
+    )
+
+    results = []
+
+    for path, words in documents.items():
+        document_tf = Counter(words)
+
+        document_vector = {
+            word: count * idf[word]
+            for word, count in document_tf.items()
+            if word in idf
+        }
+
+        document_norm = math.sqrt(
+            sum(weight ** 2 for weight in document_vector.values())
+        )
+
+        if query_norm == 0 or document_norm == 0:
+            continue
+
+        dot_product = sum(
+            query_vector.get(word, 0) * weight
+            for word, weight in document_vector.items()
+        )
+
+        score = dot_product / (query_norm * document_norm)
+
+        if score >= relevance_threshold:
+            results.append((path, round(score, 3)))
+
+    results.sort(key=lambda item: item[1], reverse=True)
 
     return results
 
